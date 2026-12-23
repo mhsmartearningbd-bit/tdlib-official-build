@@ -3,6 +3,7 @@ name: Build official TDLib (arm64-v8a)
 # Runs the OFFICIAL tdlib/td example/android scripts (fetch-sdk.sh,
 # build-openssl.sh, build-tdlib.sh) at a pinned commit. The only edit is that
 # the OpenSSL ABI loop is limited to the ABIs you ask for (default arm64-v8a).
+# Environment-only additions: 8 GB swap, Java 17 for sdkmanager, 3 compile jobs.
 # No app code, keystore or secret is in this repository.
 #
 # Run: Actions tab -> "Build official TDLib (arm64-v8a)" -> Run workflow.
@@ -51,6 +52,15 @@ jobs:
             default-jdk-headless ninja-build cmake
           php --version | head -1; java -version 2>&1 | head -1
 
+      - name: Use Java 17 (the pinned Android cmdline-tools 11076708 need it)
+        run: |
+          # Environment only; no build setting changes. The runner image ships
+          # Temurin 17, but apt above made Java 11 the default.
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          echo "JAVA_HOME_17_X64=$JAVA_HOME_17_X64"
+          "$JAVA_HOME_17_X64/bin/java" -version
+
       - name: Get official TDLib source at the pinned commit
         run: |
           cd "$WORK"
@@ -68,6 +78,16 @@ jobs:
           cd "$WORK/td/example/android"
           ./fetch-sdk.sh
           ls SDK SDK/ndk SDK/cmake
+
+      - name: Show sdkmanager error output (only runs if the step above failed)
+        if: failure()
+        run: |
+          cd "$WORK/td/example/android"
+          which java; java -version 2>&1
+          ls -la SDK SDK/cmdline-tools SDK/cmdline-tools/latest/bin || true
+          # official script hides sdkmanager's normal output; show it here
+          SDK/cmdline-tools/latest/bin/sdkmanager --sdk_root="$PWD/SDK" --version 2>&1 || true
+          yes | SDK/cmdline-tools/latest/bin/sdkmanager --sdk_root="$PWD/SDK" --licenses 2>&1 | tail -20 || true
 
       - name: Build OpenSSL (official build-openssl.sh, ABI list limited)
         run: |
