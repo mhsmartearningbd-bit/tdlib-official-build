@@ -1,0 +1,129 @@
+name: Build official TDLib (arm64-v8a)
+
+# Runs the OFFICIAL tdlib/td example/android scripts (fetch-sdk.sh,
+# build-openssl.sh, build-tdlib.sh) at a pinned commit. The only edit is that
+# the OpenSSL ABI loop is limited to the ABIs you ask for (default arm64-v8a).
+# No app code, keystore or secret is in this repository.
+#
+# Run: Actions tab -> "Build official TDLib (arm64-v8a)" -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      td_commit:
+        description: "tdlib/td commit (full 40-char hash)"
+        required: true
+        default: "ba53e6aefe05047ca11c476bfad519c5d580e7d5"
+      abis:
+        description: "ABIs to build (space separated)"
+        required: true
+        default: "arm64-v8a"
+      api_level:
+        description: "Android API level (the build that was run before used 21)"
+        required: true
+        default: "21"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04          # public repo: 4 vCPU, 16 GB RAM
+    timeout-minutes: 340           # GitHub limit is 360
+    env:
+      NDK_VERSION: "23.2.8568313"  # r23c, same as the official default
+      WORK: /mnt/work
+    steps:
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          sudo mkdir -p "$WORK" && sudo chown "$USER" "$WORK"
+          sudo fallocate -l 8G /mnt/swapfile && sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile
+          free -h; df -h / /mnt
+
+      - name: Start memory logger
+        run: |
+          nohup bash -c 'while true; do date +%T; free -m | sed -n 2,3p; sleep 10; done' > "$WORK/memory.log" 2>&1 &
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gperf php-cli zlib1g-dev libssl-dev make perl wget curl unzip git \
+            default-jdk-headless ninja-build cmake
+          php --version | head -1; java -version 2>&1 | head -1
+
+      - name: Get official TDLib source at the pinned commit
+        run: |
+          cd "$WORK"
+          git clone https://github.com/tdlib/td.git
+          cd td
+          git checkout "${{ inputs.td_commit }}"
+          echo "TDLIB_COMMIT=$(git rev-parse HEAD)" | tee "$WORK/commit.txt"
+          git log -1 --format='%H%n%cd%n%s'
+          git status --short
+          cd example/android
+          for f in check-environment.sh fetch-sdk.sh; do echo "=== $f"; cat "$f"; done
+
+      - name: Fetch Android SDK/NDK (official fetch-sdk.sh)
+        run: |
+          cd "$WORK/td/example/android"
+          ./fetch-sdk.sh
+          ls SDK SDK/ndk SDK/cmake
+
+      - name: Build OpenSSL (official build-openssl.sh, ABI list limited)
+        run: |
+          cd "$WORK/td/example/android"
+          # Only change to the official script: which ABIs are built.
+          sed -i 's/^for ABI in arm64-v8a armeabi-v7a x86_64 x86 ; do/for ABI in ${{ inputs.abis }} ; do/' build-openssl.sh
+          grep -n '^for ABI' build-openssl.sh
+          git diff --stat
+          ./build-openssl.sh SDK "$NDK_VERSION" third-party/openssl OpenSSL_1_1_1w
+          find third-party/openssl -name '*.a' -exec sha256sum {} \;
+
+      - name: Build TDLib (official build-tdlib.sh)
+        run: |
+          cd "$WORK/td/example/android"
+          # Compile jobs limited to 3 so RAM stays well inside 16 GB;
+          # the official script itself is unchanged.
+          export CMAKE_BUILD_PARALLEL_LEVEL=3
+          ./build-tdlib.sh SDK "$NDK_VERSION" third-party/openssl c++_static Java \
+            "${{ inputs.api_level }}" "${{ inputs.abis }}"
+          ls -la tdlib tdlib/libs/* tdlib/java/org/drinkless/tdlib
+
+      - name: Build tdlib-classes.jar from the generated Java sources
+        continue-on-error: true
+        run: |
+          cd "$WORK/td/example/android"
+          mkdir -p jarbuild/classes && cd jarbuild
+          wget -q https://maven.google.com/androidx/annotation/annotation/1.4.0/annotation-1.4.0.jar
+          javac -encoding UTF-8 -source 8 -target 8 \
+            -cp "../SDK/platforms/android-34/android.jar:annotation-1.4.0.jar" \
+            -d classes ../tdlib/java/org/drinkless/tdlib/*.java
+          jar cf tdlib-classes.jar -C classes .
+          unzip -l tdlib-classes.jar | tail -5
+
+      - name: Collect outputs and checksums
+        run: |
+          OUT="$WORK/out"; mkdir -p "$OUT"
+          cd "$WORK/td/example/android"
+          for abi in ${{ inputs.abis }}; do
+            mkdir -p "$OUT/libs/$abi"; cp tdlib/libs/$abi/libtdjni.so "$OUT/libs/$abi/"
+          done
+          cp tdlib/java/org/drinkless/tdlib/*.java "$OUT/"
+          cp jarbuild/tdlib-classes.jar "$OUT/" || echo "jar missing: use the .java files"
+          cp "$WORK/commit.txt" "$OUT/"
+          cd "$OUT" && find . -type f -exec sha256sum {} \; | tee SHA256SUMS.txt
+
+      - name: Upload build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdlib-official-build
+          path: /mnt/work/out
+          retention-days: 14
+
+      - name: Upload memory log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-log
+          path: /mnt/work/memory.log
+          retention-days: 7
